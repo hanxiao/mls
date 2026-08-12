@@ -116,7 +116,7 @@ han_ref_audio_array = None  # pre-loaded mx.array to skip disk IO per call
 han_ref_text = None
 
 # Default TTS model path on USB drive
-TTS_MODEL_PATH = "/Volumes/vault/ai-models/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
+TTS_MODEL_PATH = "/Volumes/han2tb/ai-models/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
 
 # Default voices for Qwen3-TTS
 TTS_VOICES = [
@@ -145,7 +145,7 @@ TTS_LANGUAGES = {
 translate_model = None
 translate_tokenizer = None
 translate_model_name = "translategemma-12b-it-8bit"
-translate_model_dir = "/Volumes/vault/ai-models/mlx-community/translategemma-12b-it-8bit"
+translate_model_dir = "/Volumes/han2tb/ai-models/mlx-community/translategemma-12b-it-8bit"
 translate_model_loading = False
 translate_server_paused = False
 
@@ -158,7 +158,7 @@ vision_config = None
 vision_model_name = "jinaai/jina-vlm-mlx"
 vision_model_loading = False
 vision_server_paused = False
-VISION_MODEL_PATH = "/Volumes/vault/ai-models/jinaai/jina-vlm-mlx"
+VISION_MODEL_PATH = "/Volumes/han2tb/ai-models/jinaai/jina-vlm-mlx"
 
 # ============================================================
 # Embedding globals
@@ -167,7 +167,7 @@ embedding_model = None  # EmbeddingEngine or None
 embedding_model_name = "jinaai/jina-embeddings-v5-omni-small-mlx"
 embedding_model_loading = False
 embedding_server_paused = False
-EMBEDDING_MODEL_PATH = "/Volumes/vault/ai-models/huggingface/hub/models--jinaai--jina-embeddings-v5-omni-small-mlx/snapshots/716c5b684db3f6ba574dd9b4f6b14af3b2eb8bda"
+EMBEDDING_MODEL_PATH = "/Volumes/han2tb/ai-models/huggingface/hub/models--jinaai--jina-embeddings-v5-omni-small-mlx/snapshots/716c5b684db3f6ba574dd9b4f6b14af3b2eb8bda"
 
 # Single lock for ALL GPU inference - MLX Metal cannot handle concurrent GPU access.
 # Separate per-service locks allowed ASR+TTS+Translate+Image to hit the GPU
@@ -353,7 +353,7 @@ async def track_inflight_requests(request, call_next):
 # Image Generation globals
 # ============================================================
 IMAGE_OUTPUT_DIR = PROJECT_DIR / "image_output"
-MFLUX_MODEL_PATH = "/Volumes/vault/ai-models/mflux/Z-Image-Turbo-mflux-4bit/"
+MFLUX_MODEL_PATH = "/Volumes/han2tb/ai-models/mflux/Z-Image-Turbo-mflux-4bit/"
 image_model = None
 image_model_loading = False
 
@@ -765,7 +765,7 @@ def load_tts_model(model_name: str = None):
         # Handle Han's voice clone model
         if tts_model_name == "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16":
             # Load the Base model
-            base_model_path = "/Volumes/vault/ai-models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+            base_model_path = "/Volumes/han2tb/ai-models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
             if not os.path.exists(base_model_path):
                 raise FileNotFoundError(f"Base model not found: {base_model_path}")
             
@@ -773,7 +773,7 @@ def load_tts_model(model_name: str = None):
             tts_model = tts_load_fn(model_path=base_model_path)
             
             # Load or extract speaker embedding
-            han_model_dir = "/Volumes/vault/ai-models/mlx-community/qwen3-tts-1.7B-han"
+            han_model_dir = "/Volumes/han2tb/ai-models/mlx-community/qwen3-tts-1.7B-han"
             embedding_cache_path = os.path.join(han_model_dir, "speaker_embedding.safetensors")
             ref_audio_path = os.path.join(han_model_dir, "ref_30s.wav")
             ref_text_path = os.path.join(han_model_dir, "ref_text_30s.txt")
@@ -838,7 +838,7 @@ def load_tts_model(model_name: str = None):
             logger.info("Pre-loaded ref audio array for Han voice clone")
         else:
             # Standard model loading
-            usb_base = "/Volumes/vault/ai-models/mlx-community"
+            usb_base = "/Volumes/han2tb/ai-models/mlx-community"
             usb_path = os.path.join(usb_base, tts_model_name.split("/")[-1])
             if os.path.exists(usb_path):
                 model_path = usb_path
@@ -2162,6 +2162,24 @@ def _resolve_base64_image(data_uri: str) -> str:
     return str(dest)
 
 
+# Special/control tokens the VLM can leak into decoded text. mlx-vlm usually
+# stops at eos, but partial/streaming decodes and PDF page loops can emit them.
+_VISION_SPECIAL_TOKENS = (
+    "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+    "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
+    "<|image_pad|>", "<|video_pad|>",
+)
+
+
+def _strip_vision_tokens(text: str) -> str:
+    """Remove VLM control tokens from generated text."""
+    if not text:
+        return ""
+    for tok in _VISION_SPECIAL_TOKENS:
+        text = text.replace(tok, "")
+    return text.strip()
+
+
 def _extract_chat_content(messages: list[ChatMessage]) -> tuple[str, list[str]]:
     """Extract text prompt and all media paths (images and/or PDFs) from messages.
 
@@ -2737,7 +2755,7 @@ def _get_gpu_stats() -> dict:
         pass
 
     # USB disk usage (if mounted)
-    usb_path = "/Volumes/vault"
+    usb_path = "/Volumes/han2tb"
     if os.path.ismount(usb_path):
         try:
             du = shutil.disk_usage(usb_path)
