@@ -2,9 +2,9 @@
 # Re-download all MLS models to the vault drive in the layouts bin/server.py expects.
 # Logs each step; continues past individual failures.
 set -u
-export HF_HOME="/Volumes/vault/ai-models/huggingface"
+export HF_HOME="/Volumes/han2tb/ai-models/huggingface"
 HF="/Users/hanxiao/Documents/mls/.venv/bin/hf"
-VAULT="/Volumes/vault"
+VAULT="/Volumes/han2tb"
 LOG() { echo "$(date '+%H:%M:%S') $*"; }
 
 # repo -> HF cache (loaded by repo id via mlx-audio / huggingface_hub)

@@ -4,8 +4,8 @@ import time, numpy as np, soundfile as sf
 from mlx_audio.tts.utils import load_model as tts_load_model
 from mlx_audio.utils import load_audio
 
-BASE = "/Volumes/vault/ai-models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
-HAN  = "/Volumes/vault/ai-models/mlx-community/qwen3-tts-1.7B-han"
+BASE = "/Volumes/han2tb/ai-models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+HAN  = "/Volumes/han2tb/ai-models/mlx-community/qwen3-tts-1.7B-han"
 
 t0 = time.time()
 print("loading base model from vault...", flush=True)
