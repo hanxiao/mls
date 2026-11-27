@@ -15,6 +15,7 @@ import json
 import uuid
 import threading
 import re
+import queue
 import logging
 import logging.handlers
 from contextlib import asynccontextmanager, contextmanager
@@ -43,7 +44,7 @@ from embeddings import (
 MFLUX_SITE_PACKAGES = os.path.expanduser("~/.local/share/uv/tools/mflux/lib/python3.12/site-packages")
 
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile, File, Form
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -115,6 +116,28 @@ han_ref_audio_path = None
 han_ref_audio_array = None  # pre-loaded mx.array to skip disk IO per call
 han_ref_text = None
 
+# The cloned voices the Base model can speak in. Each entry is one in-context example: a clip
+# and its exact transcript, loaded once and encoded once, because both are the same on every
+# request and both are expensive. "han" is the default and the one every other caller already
+# gets; "jiao" is the same voice family, a second person, for reading in JDH.
+VOICE_CLONES = {
+    "han": {
+        "dir": "/Volumes/han2tb/ai-models/mlx-community/qwen3-tts-1.7B-han",
+        "audio": "ref_30s.wav",
+        "text": "ref_text_30s.txt",
+        "label": "Han",
+    },
+    "jiao": {
+        "dir": "/Volumes/han2tb/ai-models/mlx-community/qwen3-tts-1.7B-jiao",
+        "audio": "ref_13s.wav",
+        "text": "ref_text.txt",
+        "label": "Jiao",
+    },
+}
+DEFAULT_CLONE = "han"
+# name -> {"audio": mx.array, "text": str, "codes": mx.array, "samples": int}
+clone_refs: dict = {}
+
 # Default TTS model path on USB drive
 TTS_MODEL_PATH = "/Volumes/han2tb/ai-models/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
 
@@ -159,6 +182,10 @@ vision_model_name = "jinaai/jina-vlm-mlx"
 vision_model_loading = False
 vision_server_paused = False
 VISION_MODEL_PATH = "/Volumes/han2tb/ai-models/jinaai/jina-vlm-mlx"
+# Vision (jina-vlm) is off by default: OpenClaw sends image work to Claude Opus 5
+# on Vertex instead, and keeping the VLM unloaded frees the GPU/unified memory.
+# Set MLS_VISION_ENABLED=1 to bring the local VLM back.
+VISION_ENABLED = os.environ.get("MLS_VISION_ENABLED", "0").strip().lower() not in ("", "0", "false", "no", "off")
 
 # ============================================================
 # Embedding globals
@@ -367,7 +394,7 @@ def get_audio_duration(audio_path: str) -> float:
         result = subprocess.run(
             ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", audio_path],
-            capture_output=True, text=True, timeout=10
+            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL
         )
         return float(result.stdout.strip()) * 1000
     except Exception:
@@ -741,6 +768,15 @@ def load_model(model_name: str = None):
         load_fn = stt_load_model
         generate_fn = generate_transcription
         model = stt_load_model(current_model_name)
+        # One forward pass compiles the Metal kernels. Without it the first person to speak
+        # after a restart pays for the shader build on top of their own clip.
+        try:
+            model.generate(mx.zeros((16000,), dtype=mx.float32), language="zh",
+                           max_tokens=8, verbose=False)
+            mx.clear_cache()
+            logger.info("ASR warm-up done")
+        except Exception as e:
+            logger.warning(f"ASR warm-up skipped: {e}")
     finally:
         model_loading = False
 
@@ -836,6 +872,53 @@ def load_tts_model(model_name: str = None):
                 han_ref_audio_array = _load_audio(ref_audio_path, sample_rate=24000)
             mx.eval(han_ref_audio_array)
             logger.info("Pre-loaded ref audio array for Han voice clone")
+
+            # Every cloned voice is one clip plus its transcript, and both are the same on every
+            # request: load each once, encode it once, and hand the codes back whenever that
+            # same clip comes around again. Encoding is a fifth of a second before the first
+            # word, on every answer, which is the difference between a reader that starts at
+            # once and one that clears its throat first.
+            clone_refs.clear()
+            for key, clone in VOICE_CLONES.items():
+                if key == DEFAULT_CLONE:
+                    audio_array, text = han_ref_audio_array, han_ref_text
+                else:
+                    clip = os.path.join(clone["dir"], clone["audio"])
+                    words = os.path.join(clone["dir"], clone["text"])
+                    if not (os.path.exists(clip) and os.path.exists(words)):
+                        logger.warning(f"Clone '{key}' has no reference at {clone['dir']}")
+                        continue
+                    from mlx_audio.utils import load_audio as _load_clone
+                    audio_array = _load_clone(clip, sample_rate=24000)
+                    mx.eval(audio_array)
+                    with open(words, "r", encoding="utf-8") as f:
+                        text = f.read().strip()
+                if audio_array is None or not text:
+                    continue
+                clone_refs[key] = {"audio": audio_array, "text": text, "codes": None,
+                                   "samples": int(audio_array.shape[0])}
+                logger.info(f"Clone '{key}': {clone_refs[key]['samples'] / 24000:.1f}s reference")
+
+            try:
+                t_ref = time.time()
+                for key, entry in clone_refs.items():
+                    codes = tts_model.speech_tokenizer.encode(
+                        mx.array(entry["audio"])[None, None, :])
+                    mx.eval(codes)
+                    entry["codes"] = codes
+                    logger.info(f"Clone '{key}': {codes.shape[2]} reference frames cached "
+                                f"in {(time.time() - t_ref) * 1000:.0f}ms")
+                _orig_encode = tts_model.speech_tokenizer.encode
+                _by_len = {e["samples"]: e["codes"] for e in clone_refs.values()}
+
+                def _cached_encode(audio, _codes=_by_len, _orig=_orig_encode):
+                    if getattr(audio, "ndim", 0) >= 2 and int(audio.shape[-1]) in _codes:
+                        return _codes[int(audio.shape[-1])]
+                    return _orig(audio)
+
+                tts_model.speech_tokenizer.encode = _cached_encode
+            except Exception as e:
+                logger.warning(f"Could not cache reference codes: {e}")
         else:
             # Standard model loading
             usb_base = "/Volumes/han2tb/ai-models/mlx-community"
@@ -1013,9 +1096,13 @@ def _ensure_image_model():
 
 
 def _ensure_vision_model():
-    """Load vision model on first use. Thread-safe."""
+    """Load vision model on first use. Thread-safe. No-op when disabled."""
     global vision_model
     if vision_model is not None:
+        return
+    if not VISION_ENABLED:
+        # Callers check `vision_model is None` right after this and return 503.
+        logger.info("Vision request ignored: local VLM disabled (MLS_VISION_ENABLED=1 to enable)")
         return
     with _lazy_load_lock:
         if vision_model is None:
@@ -1028,8 +1115,8 @@ def convert_wav_to_ogg(wav_path: str, ogg_path: str) -> bool:
     """Convert WAV to OGG Opus using ffmpeg. Returns True on success."""
     try:
         result = subprocess.run(
-            ["ffmpeg", "-y", "-i", wav_path, "-af", "adelay=100|100,apad=pad_dur=100ms", "-c:a", "libopus", "-b:a", "48k", ogg_path],
-            capture_output=True, text=True, timeout=60
+            ["ffmpeg", "-nostdin", "-y", "-i", wav_path, "-af", "adelay=100|100,apad=pad_dur=100ms", "-c:a", "libopus", "-b:a", "48k", ogg_path],
+            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
         )
         return result.returncode == 0
     except Exception as e:
@@ -1038,13 +1125,21 @@ def convert_wav_to_ogg(wav_path: str, ogg_path: str) -> bool:
 
 
 def convert_to_wav(audio_path: str) -> str:
-    """Convert audio to 16kHz mono WAV for best results."""
+    """Convert audio to 16kHz mono WAV for best results.
+
+    Every ffmpeg here passes -nostdin and stdin=/dev/null, because ffmpeg polls the terminal
+    for a 'q' by default. This server runs as a background job of the supervisor's terminal,
+    so that poll is a read from the controlling tty by a background process group, which the
+    kernel answers with SIGTTIN - and SIGTTIN stops the whole group, not just ffmpeg. The
+    first transcription after a restart froze ASR, TTS and embeddings together while the port
+    stayed open and every request hung (2026-11-27).
+    """
     fd, wav_path = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     result = subprocess.run([
-        "ffmpeg", "-y", "-i", audio_path,
+        "ffmpeg", "-nostdin", "-y", "-i", audio_path,
         "-ar", "16000", "-ac", "1", wav_path
-    ], capture_output=True)
+    ], capture_output=True, stdin=subprocess.DEVNULL)
     if result.returncode != 0:
         try:
             os.unlink(wav_path)
@@ -1074,6 +1169,7 @@ async def health():
         "image_model": "z-image-turbo-8bit",
         "image_loaded": image_model is not None,
         "image_loading": image_model_loading,
+        "vision_enabled": VISION_ENABLED,
         "vision_model": vision_model_name,
         "vision_loaded": vision_model is not None,
         "vision_loading": vision_model_loading,
@@ -1206,6 +1302,23 @@ def unload_embed_model():
     return {"status": "unloaded"}
 
 
+def _clean_transcript(text: str) -> str:
+    """Drop the square the old per-token streaming decode left behind.
+
+    Qwen3-ASR streams one byte-level token at a time; a Chinese character split across two
+    tokens was rendered as U+FFFD by the old decode, which is never meaningful in speech.
+    The decoder now buffers the tokens, but a partial from an older client or another model
+    can still carry one. A lone ^ and a run of ? are the model's noise for an unclear word.
+    """
+    if not text:
+        return text
+    out = text.replace("\ufffd", "")
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\s*\^\s*", " ", out)
+    out = re.sub(r"[?？]{3,}", "?", out)
+    return out.strip()
+
+
 def _transcribe_audio(audio_path: str, language: str = "zh") -> TranscribeResponse:
     """Core transcription logic. audio_path must exist on disk."""
     global model
@@ -1258,6 +1371,7 @@ def _transcribe_audio(audio_path: str, language: str = "zh") -> TranscribeRespon
         if txt_file and os.path.exists(txt_file):
             os.unlink(txt_file)
 
+    text = _clean_transcript(text)
     latency_ms = (time.time() - start) * 1000
     audio_duration_ms = get_audio_duration(audio_path)
 
@@ -1268,41 +1382,113 @@ def _transcribe_audio(audio_path: str, language: str = "zh") -> TranscribeRespon
     return TranscribeResponse(text=text, latency_ms=latency_ms)
 
 
+def _transcribe_events(audio_path: str, language: str = "zh", cleanup_path: str | None = None):
+    """Yield a transcript as it decodes, for the streaming endpoint.
+
+    Each event carries the text accumulated so far, not a delta, so a client that joins late
+    or misses one event still has the whole sentence. The final event is the authoritative
+    text; the per-token decodes are only there to make the words appear while the model works.
+    """
+    start = time.time()
+    wav_path = None
+    text = ""
+    first_ms = None
+    try:
+        if server_paused:
+            raise RuntimeError("Server is paused")
+        if model is None:
+            raise RuntimeError("Model not loaded")
+        if not os.path.exists(audio_path):
+            raise RuntimeError(f"Audio file not found: {audio_path}")
+
+        wav_path = convert_to_wav(audio_path)
+        # One token at a time, with the GPU lock released before each event goes on the wire.
+        # Holding it across the yield let a slow or disconnected reader keep every other
+        # model waiting; the MLX cache lives in the generator, so releasing between steps is
+        # safe and lets TTS/embedding work interleave.
+        stream = model.generate(wav_path, language=language or "zh", stream=True)
+        while True:
+            with _gpu_queue():
+                try:
+                    result = next(stream)
+                except StopIteration:
+                    break
+            if result.text:
+                if first_ms is None:
+                    first_ms = (time.time() - start) * 1000
+                text += result.text
+                yield {"text": text, "done": False}
+        with _gpu_queue():
+            _maybe_clear_gpu_cache()
+
+        text = _clean_transcript(text)
+        latency_ms = (time.time() - start) * 1000
+        audio_duration_ms = get_audio_duration(audio_path)
+        if text:
+            save_to_history(audio_path, text, latency_ms, audio_duration_ms, current_model_name)
+        logger.info(
+            f"ASR stream: {Path(audio_path).name}, {len(text)}ch, "
+            f"first={first_ms or 0:.0f}ms, total={latency_ms:.0f}ms, "
+            f"audio={audio_duration_ms:.0f}ms")
+        yield {"text": text, "done": True, "latency_ms": latency_ms}
+    except Exception as e:
+        logger.error(f"ASR stream error: {e}", exc_info=True)
+        yield {"error": f"Transcription failed: {e}", "done": True}
+    finally:
+        if wav_path and os.path.exists(wav_path):
+            os.unlink(wav_path)
+        if cleanup_path and os.path.exists(cleanup_path):
+            os.unlink(cleanup_path)
+
+
 @app.post("/transcribe")
 async def transcribe(request: Request):
-    """Transcribe audio. Accepts JSON (path or audio_base64) or multipart file upload."""
+    """Transcribe audio. Accepts JSON (path or audio_base64) or multipart file upload.
+
+    ?stream=1 returns SSE: {text, done} events with the accumulated transcript.
+    """
     content_type = request.headers.get("content-type", "")
     tmp_path = None
-    try:
-        if "multipart/form-data" in content_type:
-            form = await request.form()
-            file = form.get("file")
-            language = form.get("language", "zh")
-            if file is None:
-                raise HTTPException(status_code=400, detail="Missing 'file' in multipart upload")
-            suffix = Path(file.filename).suffix if file.filename else ".ogg"
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-                f.write(await file.read())
+    language = "zh"
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        file = form.get("file")
+        language = form.get("language", "zh")
+        if file is None:
+            raise HTTPException(status_code=400, detail="Missing 'file' in multipart upload")
+        suffix = Path(file.filename).suffix if file.filename else ".ogg"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+            f.write(await file.read())
+            tmp_path = f.name
+        audio_path = tmp_path
+    else:
+        body = await request.json()
+        path = body.get("path")
+        audio_base64 = body.get("audio_base64")
+        language = body.get("language", "zh")
+        if path:
+            audio_path = path
+        elif audio_base64:
+            try:
+                audio_bytes = base64.b64decode(audio_base64)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid base64 audio")
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                f.write(audio_bytes)
                 tmp_path = f.name
-            return await run_in_threadpool(_transcribe_audio, tmp_path, language)
+            audio_path = tmp_path
         else:
-            body = await request.json()
-            path = body.get("path")
-            audio_base64 = body.get("audio_base64")
-            language = body.get("language", "zh")
-            if path:
-                return await run_in_threadpool(_transcribe_audio, path, language)
-            elif audio_base64:
-                try:
-                    audio_bytes = base64.b64decode(audio_base64)
-                except ValueError:
-                    raise HTTPException(status_code=400, detail="Invalid base64 audio")
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                    f.write(audio_bytes)
-                    tmp_path = f.name
-                return await run_in_threadpool(_transcribe_audio, tmp_path, language)
-            else:
-                raise HTTPException(status_code=400, detail="Either 'path' or 'audio_base64' is required")
+            raise HTTPException(status_code=400, detail="Either 'path' or 'audio_base64' is required")
+
+    if request.query_params.get("stream") in ("1", "true"):
+        return StreamingResponse(
+            (f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+             for ev in _transcribe_events(audio_path, language, tmp_path)),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    try:
+        return await run_in_threadpool(_transcribe_audio, audio_path, language)
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -1402,6 +1588,10 @@ def switch_tts_model(req: SwitchTTSModelRequest):
 async def get_tts_voices():
     """List available voices."""
     voices = list(TTS_VOICES)
+    if tts_model_name == "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16":
+        for key, clone in VOICE_CLONES.items():
+            voices.insert(0, {"id": key, "name": clone["label"], "language": "auto",
+                              "gender": "unknown", "clone": True})
     if tts_model and hasattr(tts_model, 'get_supported_speakers'):
         model_speakers = tts_model.get_supported_speakers()
         existing_ids = {v["id"] for v in voices}
@@ -1501,17 +1691,21 @@ def synthesize(req: SynthesizeRequest):
             import numpy as np
             import soundfile as sf
 
+            # Sentence group by sentence group, for the reason _speech_segments gives: one pass
+            # over a long text drifts into a lower, hoarser voice by the end of it.
+            clone_key, clone = _clone_for(req.voice)
             with _gpu_queue():
                 audio_chunks = []
-                for result in tts_model.generate(
-                    text=req.text,
-                    lang_code=lang_code,
-                    ref_audio=han_ref_audio_array,
-                    ref_text=han_ref_text,
-                    verbose=False,
-                ):
-                    if result.audio is not None:
-                        audio_chunks.append(np.array(result.audio))
+                for piece in _speech_segments(req.text) or [req.text]:
+                    for result in tts_model.generate(
+                        text=piece,
+                        lang_code=lang_code,
+                        ref_audio=clone["audio"] if clone else han_ref_audio_array,
+                        ref_text=clone["text"] if clone else han_ref_text,
+                        verbose=False,
+                    ):
+                        if result.audio is not None:
+                            audio_chunks.append(np.array(result.audio))
                 _maybe_clear_gpu_cache()
 
             if not audio_chunks:
@@ -1600,6 +1794,362 @@ def synthesize(req: SynthesizeRequest):
         latency_ms = (time.time() - start) * 1000
         logger.error(f"TTS error: {e}")
         raise HTTPException(status_code=500, detail=f"TTS generation failed: {str(e)}")
+
+
+def _clone_for(voice: str):
+    """The reference a request is asking for: a named clone, or the default one.
+
+    `voice` is the same field the stock models use for a speaker, and a clone answers to its
+    own name ("han", "jiao"). Anything else - "Chelsie", or nothing - is the default clone,
+    which is what every caller that has never heard of this got before there was a choice.
+    """
+    key = (voice or "").strip().lower()
+    if key in clone_refs:
+        return key, clone_refs[key]
+    entry = clone_refs.get(DEFAULT_CLONE)
+    return DEFAULT_CLONE, entry
+
+
+class SynthesizeStreamRequest(SynthesizeRequest):
+    # Seconds of audio per chunk. The talker runs at 12.5 codec tokens a second, so 1.0 is
+    # twelve tokens: the first of them is on the wire a second of speech early, and the
+    # decoder is restarted twelve times a minute rather than twice a second.
+    streaming_interval: float = 1.0
+    # Codec tokens of the previous chunk re-decoded so the seam has the context it needs.
+    # The library re-decodes twenty-five, which is four times the work of the chunk it is
+    # meant to smooth: eight is a third of a second of context and the seam is inaudible.
+    context_tokens: int = 8
+
+
+# A sentence ends at one of these. Chinese needs no space after it and Latin does, so the two
+# cases are one pattern: splitting "12.8" in half was the first thing this got wrong.
+_SENTENCE = re.compile(r"(?<=[。！？])\s*|(?<=[.!?])\s+")
+
+
+def _speech_segments(text: str, target: int = 220) -> list:
+    """The text as sentence groups of about `target` characters, in order, losing nothing.
+
+    Every segment is generated with a fresh KV cache, and that is the point. One pass over a
+    long answer drifts: measured on a 1,600-character answer, the voice fell from 123Hz to 81Hz
+    over 107 seconds and the last sentence came back as "a cash that stopped being used". Cut
+    into nine sentence groups, the same answer held 107-146Hz throughout and its last sentence
+    transcribed exactly. The cost is one prefill per segment, about a third of a second, and it
+    buys a voice that does not sink.
+
+    A sentence longer than the target is cut at a comma rather than left whole, because one
+    800-character sentence would drift like the answer it came from.
+    """
+    text = " ".join(text.split())
+    if not text:
+        return []
+    pieces, current = [], ""
+    for part in _SENTENCE.split(text):
+        part = part.strip()
+        if not part:
+            continue
+        if current and len(current) + 1 + len(part) > target:
+            pieces.append(current)
+            current = part
+        else:
+            current = f"{current} {part}".strip() if current else part
+    if current:
+        pieces.append(current)
+
+    out = []
+    for piece in pieces:
+        while len(piece) > target * 1.8:
+            # The last comma or Chinese comma inside the window, else the window itself.
+            window = int(target * 1.2)
+            cut = max(piece.rfind(",", 0, window), piece.rfind("，", 0, window),
+                      piece.rfind("、", 0, window))
+            if cut < target * 0.4:
+                cut = window
+            out.append(piece[:cut + 1].strip())
+            piece = piece[cut + 1:].strip()
+        if piece:
+            out.append(piece)
+    return out
+
+
+def _icl_stream(model, text, lang_code, ref_audio, ref_text, *,
+                chunk_tokens=12, context_tokens=8, max_tokens=4096, timings=None):
+    """Yield the audio of one answer as it is generated, a chunk at a time.
+
+    The text goes through the model a sentence group at a time - see _speech_segments - so the
+    voice stays the same voice from the first sentence to the last, and the audio of every group
+    is streamed as it is decoded rather than at the end of it. Each yield is
+    `(float32 samples, is_final)`.
+    """
+    pieces = _speech_segments(text)
+    if not pieces:
+        return
+    if timings is not None:
+        timings["segments"] = len(pieces)
+    for index, piece in enumerate(pieces):
+        yield from _speak_segment(
+            model, piece, lang_code, ref_audio, ref_text,
+            chunk_tokens=chunk_tokens, context_tokens=context_tokens,
+            max_tokens=max_tokens, last=index == len(pieces) - 1,
+            timings=timings if index == 0 else None,
+        )
+
+
+def _speak_segment(model, text, lang_code, ref_audio, ref_text, *,
+                   chunk_tokens=12, context_tokens=8, max_tokens=4096, last=False,
+                   timings=None):
+    """One sentence group, from its prefill to its last decoded chunk.
+
+    The same loop mlx_audio's own `_generate_icl` runs, with the two numbers that decide its
+    speed under our control: how many tokens a chunk holds and how much of the previous chunk
+    is decoded again for context. Everything else - the reference prefill, the sampling, the
+    repetition penalty that ICL needs, the token cap that stops a long reference from rambling -
+    is the library's, copied so a change here cannot silently disagree with a change there
+    about what the voice is.
+    """
+    import numpy as np
+
+    config = model.config.talker_config
+    eos = config.codec_eos_token_id
+    suppress = [i for i in range(config.vocab_size - 1024, config.vocab_size) if i != eos]
+    upsample = model.speech_tokenizer.decode_upsample_rate
+
+    t_prep = time.time()
+    input_embeds, trailing_text_hidden, tts_pad_embed, _ = (
+        model._prepare_icl_generation_inputs(
+            text=text, ref_audio=ref_audio, ref_text=ref_text, language=lang_code)
+    )
+    mx.eval(input_embeds, trailing_text_hidden, tts_pad_embed)
+    if timings is not None:
+        timings["prep"] = (time.time() - t_prep) * 1000
+        timings["prefill_positions"] = int(input_embeds.shape[1])
+
+    # The library's cap, kept because it is what keeps a 30-second reference from turning a
+    # two-sentence answer into a minute of speech: six codec tokens per text token, at least
+    # seventy-five.
+    target_tokens = len(model.tokenizer.encode(text))
+    limit = min(max_tokens, max(75, target_tokens * 6))
+
+    cache = model.talker.make_cache()
+    codes = []              # every codec frame generated so far in this group
+    decoded = 0             # how many of them have been heard
+    trailing_idx = 0
+    generated = []          # the first codebook's ids, for the repetition penalty
+
+    while len(codes) < limit:
+        logits, hidden = model.talker(input_embeds, cache=cache)
+        next_token = model._sample_token(
+            logits, temperature=0.9, top_k=50, top_p=1.0, repetition_penalty=1.5,
+            generated_tokens=generated or None, suppress_tokens=suppress, eos_token_id=eos,
+        )
+        token_id = int(next_token[0, 0])
+        if token_id == eos:
+            break
+        generated.append(token_id)
+
+        frame = [next_token]
+        code_hidden = hidden[:, -1:, :]
+        code_cache = model.talker.code_predictor.make_cache()
+        for idx in range(config.num_code_groups - 1):
+            if idx == 0:
+                code_input = mx.concatenate(
+                    [code_hidden, model.talker.get_input_embeddings()(next_token)], axis=1)
+            else:
+                code_input = model.talker.code_predictor.codec_embedding[idx - 1](frame[-1])
+            code_logits, code_cache, _ = model.talker.code_predictor(
+                code_input, cache=code_cache, generation_step=idx)
+            frame.append(model._sample_token(code_logits, temperature=0.9, top_k=50))
+        mx.eval(*frame)
+        codes.append(mx.concatenate(frame, axis=1))
+
+        if trailing_idx < trailing_text_hidden.shape[1]:
+            text_embed = trailing_text_hidden[:, trailing_idx:trailing_idx + 1, :]
+            trailing_idx += 1
+        else:
+            text_embed = tts_pad_embed
+        codec_embed = model.talker.get_input_embeddings()(next_token)
+        for i, code in enumerate(frame[1:]):
+            codec_embed = codec_embed + model.talker.code_predictor.codec_embedding[i](code)
+        input_embeds = text_embed + codec_embed
+        mx.eval(input_embeds)
+
+        if len(codes) - decoded >= chunk_tokens:
+            audio = _decode_frames(model, codes, decoded, context_tokens, upsample)
+            if audio is not None:
+                yield audio, False
+            decoded = len(codes)
+
+    if len(codes) > decoded:
+        audio = _decode_frames(model, codes, decoded, context_tokens, upsample)
+        if audio is not None:
+            yield audio, last
+    elif last and codes:
+        yield np.zeros(0, dtype=np.float32), True
+    mx.clear_cache()
+
+
+def _decode_frames(model, codes, decoded, context_tokens, upsample):
+    """The audio of the frames after `decoded`, decoded with `context_tokens` of run-up."""
+    import numpy as np
+
+    start = max(0, decoded - context_tokens)
+    window = mx.stack(codes[start:], axis=1)
+    mx.eval(window)
+    audio = model._decode_chunk(window, chunk_tokens=len(codes) - decoded)
+    mx.eval(audio)
+    trim = (decoded - start) * upsample
+    if trim:
+        if trim >= audio.shape[0]:
+            return None
+        audio = audio[trim:]
+    return np.asarray(audio, dtype=np.float32).reshape(-1)
+
+
+@app.post("/synthesize/stream")
+async def synthesize_stream(req: SynthesizeStreamRequest, profile: bool = False):
+    """Synthesize speech and stream it as it is generated: raw PCM, mono, s16le, 24 kHz.
+
+    The same text and voice as /synthesize, but the first second of audio is on the wire while
+    the rest is still being sampled, which is the whole difference between a reader that starts
+    talking and one that sits silent for as long as the answer takes to speak. The body is the
+    audio itself rather than base64 or a file, so a browser can play it with an AudioContext and
+    nothing has to be decoded or fetched twice; the format is in the headers because a raw
+    stream has nowhere else to put it.
+
+    Nothing is written to disk and nothing goes into the history: this is a reader, not a
+    generated file, and a long answer read twice should not leave two rows behind.
+
+    Generation runs in a thread of its own and the reply only pumps its chunks out, because the
+    reader stopping has to be able to stop the model. A sync generator is iterated in a thread
+    pool that cannot be cancelled: the request ends, the thread keeps sampling into a closed
+    socket, and it held the GPU lock for a minute after one stopped answer (measured
+    2026-11-12). Here the reply is cancelled at any moment, the thread sees the flag at its next
+    chunk, and the lock is back before the person has finished pressing the button.
+    """
+    import numpy as np
+
+    if tts_server_paused:
+        raise HTTPException(status_code=503, detail="TTS server is paused")
+    if tts_model is None:
+        raise HTTPException(status_code=503, detail="TTS model not loaded")
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="Text is empty")
+
+    lang_map = {"zh": "chinese", "en": "english", "de": "german",
+                "it": "italian", "pt": "portuguese", "es": "spanish",
+                "ja": "japanese", "ko": "korean", "fr": "french", "ru": "russian"}
+    lang_code = lang_map.get(req.language, req.language)
+    sample_rate = getattr(tts_model, "sample_rate", 24000) or 24000
+    started = time.time()
+
+    def pcm(audio) -> bytes:
+        """One chunk of float audio as the little-endian 16-bit samples a player wants."""
+        a = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if a.size == 0:
+            return b""
+        return (np.clip(a, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+    # Four chunks of slack: enough that the model never waits for the wire, little enough that a
+    # stopped answer is not already spoken a second ahead of the person who stopped it.
+    out: queue.Queue = queue.Queue(maxsize=4)
+    stop = threading.Event()
+    state = {"first": None, "samples": 0, "timings": {}}
+
+    def produce():
+        """The model's side: sample, decode, hand over a chunk. Stops when the reader does."""
+        try:
+            with _gpu_queue():
+                is_base = getattr(tts_model.config, "tts_model_type", "base") == "base"
+                clone_key, clone = _clone_for(req.voice)
+                if is_base and clone is not None:
+                    chunks = _icl_stream(
+                        tts_model, req.text, lang_code, clone["audio"], clone["text"],
+                        chunk_tokens=max(1, round(req.streaming_interval * 12.5)),
+                        context_tokens=max(0, req.context_tokens),
+                        timings=state["timings"],
+                    )
+                else:
+                    # Another model, or a voice that needs the file-based path: the library's
+                    # own loop, which is the one that knows how that model wants to be asked.
+                    chunks = (
+                        (np.asarray(r.audio, dtype=np.float32), getattr(r, "is_final_chunk", False))
+                        for r in tts_model.generate(
+                            text=req.text, voice=req.voice, instruct=req.instruct,
+                            lang_code=lang_code, speed=req.speed, verbose=False,
+                            stream=True, streaming_interval=req.streaming_interval,
+                        ) if r.audio is not None
+                    )
+                for audio, _final in chunks:
+                    if stop.is_set():
+                        break
+                    body = pcm(audio)
+                    if not body:
+                        continue
+                    if state["first"] is None:
+                        state["first"] = (time.time() - started) * 1000
+                        logger.info(f"TTS stream first chunk after {state['first']:.0f}ms "
+                                    f"({len(req.text)}ch, {req.language}, "
+                                    f"voice {req.voice or DEFAULT_CLONE})")
+                    state["samples"] += len(body) // 2
+                    # A put that times out is a reader that stopped reading without closing.
+                    while not stop.is_set():
+                        try:
+                            out.put(body, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+                _maybe_clear_gpu_cache()
+        except Exception as e:
+            # The status line is long gone by now, so a failure is said in the log and the
+            # stream ends. The player treats a short stream as the end of the answer.
+            logger.error(f"TTS stream error: {e}", exc_info=True)
+        finally:
+            try:
+                out.put(None, timeout=0.5)
+            except queue.Full:
+                pass
+            wall = time.time() - started
+            audio_s = state["samples"] / sample_rate
+            logger.info(
+                f"TTS stream done: {len(req.text)}ch, {audio_s:.1f}s audio, "
+                f"{wall:.1f}s wall, first {state['first'] or 0:.0f}ms, "
+                f"RTF {wall / max(audio_s, 1e-6):.2f}"
+                + (", stopped" if stop.is_set() else "")
+            )
+            if profile:
+                logger.info(
+                    f"TTS profile: prep {state['timings'].get('prep', 0):.0f}ms, "
+                    f"prefill {state['timings'].get('prefill_positions', 0)} positions, "
+                    f"voice {clone_key}, "
+                    f"chunk {req.streaming_interval}s + {req.context_tokens} ctx, "
+                    f"{audio_s * 12.5:.0f} tokens in {wall:.2f}s "
+                    f"({wall * 1000 / max(audio_s * 12.5, 1):.0f}ms/token all in)"
+                )
+
+    threading.Thread(target=produce, daemon=True).start()
+
+    async def gen():
+        try:
+            while True:
+                body = await asyncio.to_thread(out.get)
+                if body is None:
+                    break
+                yield body
+        finally:
+            # The reader stopped, or the whole answer was spoken: either way the model must not
+            # keep the GPU for a paragraph nobody is listening to.
+            stop.set()
+
+    return StreamingResponse(
+        gen(),
+        media_type="audio/L16",
+        headers={
+            "x-sample-rate": str(sample_rate),
+            "x-channels": "1",
+            "x-encoding": "pcm_s16le",
+            "cache-control": "no-store, no-transform",
+            "x-accel-buffering": "no",
+        },
+    )
 
 
 # ============================================================
@@ -1711,15 +2261,15 @@ def _synthesize_file_worker(src_path: Path, out_path: Path, language: str, voice
 
         if fmt == "ogg":
             result = subprocess.run(
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                ["ffmpeg", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
                  "-c:a", "libopus", "-b:a", "48k", str(out_path)],
-                capture_output=True, text=True, timeout=300
+                capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL
             )
         else:
             result = subprocess.run(
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                ["ffmpeg", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
                  "-c:a", "pcm_s16le", str(out_path)],
-                capture_output=True, text=True, timeout=300
+                capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL
             )
 
         if result.returncode != 0:
@@ -2728,7 +3278,7 @@ def _get_gpu_stats() -> dict:
     try:
         result = subprocess.run(
             ["ioreg", "-r", "-d", "1", "-c", "IOAccelerator"],
-            capture_output=True, text=True, timeout=2,
+            capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL,
         )
         out = result.stdout
         m = re.search(r'"Device Utilization %"=(\d+)', out)

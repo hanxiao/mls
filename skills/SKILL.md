@@ -68,6 +68,41 @@ Response:
 
 Download audio: `curl http://127.0.0.1:18321/tts_audio/<filename> -o output.ogg`
 
+Cloned voices (`/api/tts/voices` lists them first while the Base model is loaded):
+- `"voice": "han"` — Han, from `qwen3-tts-1.7B-han/ref_30s.wav`. The default: `/synthesize` and
+  `/synthesize/stream` with no `voice`, or with any speaker name the stock models use, speak in
+  this one.
+- `"voice": "jiao"` — Jiao, from `qwen3-tts-1.7B-jiao/ref_13s.wav` (one of her own WeChat voice
+  notes, 13.2s, with its exact transcript). Added 2026-11-12 for the JDH reader; generating the
+  same English sentence through the two lands at 240Hz and 132Hz respectively.
+
+Long text is generated a sentence group at a time (~220 characters, cut at sentence ends and
+commas), each with a fresh KV cache. One pass over a 1,600-character text drifts: the voice fell
+from 123Hz to 81Hz over 107 seconds and the last sentence came back as "a cash that stopped
+being used". Grouped, it held 107-146Hz and the last sentence transcribed exactly, for about a
+third of a second of extra prefill per group. Both `/synthesize` and `/synthesize/stream` do
+this; nothing about it is optional, because the alternative is a voice that sinks.
+
+Streaming TTS (the first second of speech leaves while the rest is still being generated):
+```
+POST /synthesize/stream
+{
+  "text": "content to speak",
+  "language": "en",
+  "voice": "han",              # optional, "han" (default) or "jiao"
+  "streaming_interval": 1.0,   # optional, seconds of audio per chunk (default 1.0)
+  "context_tokens": 8          # optional, codec tokens re-decoded for the seam (default 8)
+}
+
+Response: raw PCM, mono, s16le, `x-sample-rate` Hz (24000), `x-channels: 1`,
+`x-encoding: pcm_s16le`, chunked as it is produced. Nothing is written to disk and nothing
+enters the history. Closing the connection stops generation at the next chunk.
+```
+Measured on the M3 Ultra with the Omni indexer competing for the GPU: first chunk at 0.85s,
+0.8x realtime for a 14s answer, and 0.84x for a 112-second one. The library's own loop re-decodes 25 tokens of context per
+chunk (5x the decoder work at a 0.5s chunk); this one takes the context size and the chunk
+size as parameters and streams through a thread, so a stopped answer releases the GPU at once.
+
 Language codes: `chinese`, `english`, `german`, `italian`, `portuguese`, `spanish`, `japanese`, `korean`, `french`, `russian`
 
 File-based TTS (long text):
