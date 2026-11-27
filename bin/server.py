@@ -1441,19 +1441,27 @@ def _transcribe_events(audio_path: str, language: str = "zh", cleanup_path: str 
             os.unlink(cleanup_path)
 
 
+# The container names a raw body may carry, by content type. ffmpeg would sniff a webm named
+# .wav anyway, but the name is what the history and any format detection read.
+AUDIO_SUFFIX = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a",
+                "audio/m4a": ".m4a", "audio/mpeg": ".mp3", "audio/wav": ".wav",
+                "audio/x-wav": ".wav", "audio/aac": ".aac", "audio/flac": ".flac"}
+
+
 @app.post("/transcribe")
 async def transcribe(request: Request):
-    """Transcribe audio. Accepts JSON (path or audio_base64) or multipart file upload.
+    """Transcribe audio. Accepts the clip itself (any audio/* body), a multipart file upload,
+    or JSON (a path or audio_base64).
 
     ?stream=1 returns SSE: {text, done} events with the accumulated transcript.
     """
-    content_type = request.headers.get("content-type", "")
+    ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     tmp_path = None
-    language = "zh"
-    if "multipart/form-data" in content_type:
+    language = request.query_params.get("language") or "zh"
+    if "multipart/form-data" in ctype:
         form = await request.form()
         file = form.get("file")
-        language = form.get("language", "zh")
+        language = form.get("language") or language
         if file is None:
             raise HTTPException(status_code=400, detail="Missing 'file' in multipart upload")
         suffix = Path(file.filename).suffix if file.filename else ".ogg"
@@ -1461,11 +1469,30 @@ async def transcribe(request: Request):
             f.write(await file.read())
             tmp_path = f.name
         audio_path = tmp_path
+    elif ctype.startswith("audio/") or ctype == "application/octet-stream":
+        # The clip itself, the way the harness's /asr takes it and the way curl sends one. A
+        # body that was neither multipart nor JSON used to reach request.json() below, and a
+        # webm's bytes came back as a 500 with a UnicodeDecodeError in the log (2026-11-27).
+        raw = await request.body()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Audio body is empty")
+        with tempfile.NamedTemporaryFile(suffix=AUDIO_SUFFIX.get(ctype, ".webm"),
+                                         delete=False) as f:
+            f.write(raw)
+            tmp_path = f.name
+        audio_path = tmp_path
     else:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="Body is neither audio, multipart, nor JSON: send the clip with an "
+                       "audio/* content type, a multipart 'file' field, or {\"path\"} / "
+                       "{\"audio_base64\"}")
         path = body.get("path")
         audio_base64 = body.get("audio_base64")
-        language = body.get("language", "zh")
+        language = body.get("language") or language
         if path:
             audio_path = path
         elif audio_base64:

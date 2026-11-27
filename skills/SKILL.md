@@ -10,14 +10,22 @@ Dashboard: `http://127.0.0.1:18321/history`
 
 ## 1. ASR (Speech-to-Text)
 
-**Model**: Qwen3-ASR-0.6B-bf16 (HuggingFace cache)
+**Model**: Qwen3-ASR-1.7B-8bit (HuggingFace cache, `HF_HOME=/Volumes/han2tb/ai-models/huggingface`)
 
 ```
 POST /transcribe
+Content-Type: audio/webm          # the clip itself; any audio/*, or application/octet-stream.
+                                  # ?language=en overrides the default "zh"
+
+POST /transcribe                  # or multipart, the way the JDH harness sends it
+Content-Type: multipart/form-data
+file=<the clip>; language=zh
+
+POST /transcribe                  # or JSON, for a file already on this machine
 Content-Type: application/json
 
 {
-  "path": "/absolute/path/to/audio.ogg",   # required, local file path
+  "path": "/absolute/path/to/audio.ogg",   # required unless audio_base64 is given
   "language": "zh"                          # optional, default "zh"
 }
 
@@ -28,9 +36,13 @@ Response:
 }
 ```
 
+`?stream=1` answers `text/event-stream` instead: one `data:` event per decoded step, each
+carrying the text accumulated so far, ending with `{"text", "done": true, "latency_ms"}`.
+
 Notes:
 - Input: any audio format (auto-converts to WAV internally)
 - `path` must be an absolute local file path, not a URL
+- A body that is none of the three is a 400 that names them, never a 500
 - OpenClaw voice messages already route through this via `qwen3-asr` wrapper script
 
 ---
